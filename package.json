@@ -1,9 +1,12 @@
 {
   "name": "@siemsiem/wstunnel",
-  "version": "0.1.0",
+  "version": "0.3.1",
   "type": "module",
   "main": "./dist/ws.js",
   "types": "./dist/ws.d.ts",
+  "bin": {
+    "wstunnel": "./dist/bridge.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/ws.d.ts",
@@ -12,6 +15,10 @@
     "./server": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./cli": {
+      "types": "./dist/bridge.d.ts",
+      "default": "./dist/bridge.js"
     }
   },
   "files": [

@@ -1,15 +1,9 @@
-FROM ghcr.io/home-assistant/base:latest
-
-RUN apk add --no-cache curl ca-certificates unzip tzdata bash
-RUN curl -fsSL https://bun.sh/install | bash
-ENV BUN_INSTALL=/root/.bun
-ENV PATH="$BUN_INSTALL/bin:${PATH}"
+FROM oven/bun:1-alpine
 
 WORKDIR /app
-COPY package.json tsconfig.json ./
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile --production
 COPY src ./src
-COPY run.sh /run.sh
-RUN chmod a+x /run.sh
-RUN bun install
 
-CMD ["/run.sh"]
+EXPOSE 8085
+CMD ["bun", "run", "src/index.ts"]

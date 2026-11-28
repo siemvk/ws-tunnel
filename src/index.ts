@@ -38,7 +38,7 @@ type User = {
   createdAt: number;
 };
 
-const usersFile = process.env.USERS_FILE ?? (existsSync("/data") ? "/data/users.json" : "users.json");
+const usersFile = process.env.USERS_FILE ?? "users.json";
 const users = new Map<string, User>();
 try {
   if (existsSync(usersFile)) {
