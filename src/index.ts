@@ -1,5 +1,5 @@
 import { randomUUIDv7, type ServerWebSocket } from "bun";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { ABOUT_STRING, NO_SERVER } from "./about";
 
@@ -50,6 +50,63 @@ try {
 
 function saveUsers() {
   writeFileSync(usersFile, JSON.stringify([...users.values()], null, 2));
+}
+
+function findUserCI(name: string): User | undefined {
+  const lower = name.toLowerCase();
+  for (const u of users.values()) {
+    if (u.name.toLowerCase() === lower) return u;
+  }
+  return undefined;
+}
+
+type OidcDiscovery = { authorization_endpoint: string; token_endpoint: string; userinfo_endpoint: string };
+let cachedOidc: { issuer: string; data: OidcDiscovery } | null = null;
+// ponytail: in-memory PKCE state map, move to file/DB if scaling past 1 replica
+const ssoStates = new Map<string, { verifier: string; returnTo?: string; cliPort?: number; exp: number }>();
+
+function getOidcConfig() {
+  const issuer = process.env.OIDC_ISSUER?.replace(/\/+$/, "");
+  const clientId = process.env.OIDC_CLIENT_ID;
+  const clientSecret = process.env.OIDC_CLIENT_SECRET;
+  if (!issuer || !clientId || !clientSecret) return null;
+  return {
+    issuer,
+    clientId,
+    clientSecret,
+    redirectUri: process.env.OIDC_REDIRECT_URI,
+    autoCreate: process.env.OIDC_AUTO_CREATE === "true",
+    adminGroup: process.env.OIDC_ADMIN_GROUP,
+  };
+}
+
+async function discoverOidc(issuer: string): Promise<OidcDiscovery> {
+  if (cachedOidc?.issuer === issuer) return cachedOidc.data;
+  const res = await fetch(`${issuer}/.well-known/openid-configuration`);
+  if (!res.ok) throw new Error("OIDC discovery failed");
+  const data = (await res.json()) as OidcDiscovery;
+  cachedOidc = { issuer, data };
+  return data;
+}
+
+function resolveSsoRedirectUri(req: Request, url: URL, configured?: string): string {
+  if (configured) return configured;
+  const proto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() || url.protocol.replace(":", "");
+  const host = req.headers.get("x-tunnel-host") ?? req.headers.get("host") ?? url.host;
+  return `${proto}://${host}/_sso/callback`;
+}
+
+function isSafeReturnTo(raw: string | null): string | undefined {
+  if (!raw) return undefined;
+  if (raw.startsWith("/") && !raw.startsWith("//")) return raw;
+  try {
+    const parsed = new URL(raw);
+    if ((parsed.protocol === "https:" || parsed.protocol === "http:") &&
+        subdomainDomains.some((d) => parsed.hostname.toLowerCase().endsWith(`.${d}`))) {
+      return parsed.toString();
+    }
+  } catch {}
+  return undefined;
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -197,7 +254,7 @@ const server = Bun.serve<WSData>({
     : undefined,
   async fetch(req, server) {
     const url = new URL(req.url);
-    const hostname = (req.headers.get("host") ?? url.hostname).split(":")[0]!.toLowerCase();
+    const hostname = (req.headers.get("x-tunnel-host") ?? req.headers.get("host") ?? url.hostname).split(":")[0]!.toLowerCase();
     const matchedBase = subdomainDomains.find((d) => hostname.endsWith(`.${d}`));
     const subdomainLobby = matchedBase ? hostname.slice(0, -(matchedBase.length + 1)) : undefined;
 
@@ -238,6 +295,132 @@ const server = Bun.serve<WSData>({
     }
 
     if (!subdomainLobby && url.pathname === "/") return new Response(ABOUT_STRING);
+
+    if (!subdomainLobby && (url.pathname === "/_sso" || url.pathname === "/_sso/callback")) {
+      const cfg = getOidcConfig();
+      if (!cfg) return new Response("SSO not configured", { status: 404 });
+
+      if (url.pathname === "/_sso") {
+        const disc = await discoverOidc(cfg.issuer);
+        const now = Date.now();
+        for (const [k, v] of ssoStates) if (v.exp < now) ssoStates.delete(k);
+
+        const cliPortNum = Number(url.searchParams.get("cli_port"));
+        const cliPort = Number.isInteger(cliPortNum) && cliPortNum >= 1024 && cliPortNum <= 65535 ? cliPortNum : undefined;
+        const returnTo = isSafeReturnTo(url.searchParams.get("returnTo"));
+
+        const state = randomBytes(16).toString("hex");
+        const verifier = randomBytes(32).toString("base64url");
+        const challenge = createHash("sha256").update(verifier).digest("base64url");
+        ssoStates.set(state, { verifier, returnTo, cliPort, exp: now + 5 * 60_000 });
+
+        const params = new URLSearchParams({
+          response_type: "code",
+          client_id: cfg.clientId,
+          redirect_uri: resolveSsoRedirectUri(req, url, cfg.redirectUri),
+          scope: "openid profile email groups",
+          state,
+          code_challenge: challenge,
+          code_challenge_method: "S256",
+        });
+
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: `${disc.authorization_endpoint}?${params}`,
+            "set-cookie": `__sso_state=${state}; Path=/_sso; Max-Age=300; HttpOnly; SameSite=Lax`,
+          },
+        });
+      }
+
+      const code = url.searchParams.get("code");
+      const state = url.searchParams.get("state");
+      const cookieState = rawCookie?.match(/(?:^|;\s*)__sso_state=([^;]+)/)?.[1];
+      const pending = state ? ssoStates.get(state) : undefined;
+      if (state) ssoStates.delete(state);
+
+      const clearState = "__sso_state=; Path=/_sso; Max-Age=0; HttpOnly; SameSite=Lax";
+      if (!code || !state || !pending || pending.exp < Date.now() || cookieState !== state) {
+        return new Response("Invalid or expired SSO state", { status: 400, headers: { "set-cookie": clearState } });
+      }
+
+      try {
+        const disc = await discoverOidc(cfg.issuer);
+        const tokenRes = await fetch(disc.token_endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code,
+            redirect_uri: resolveSsoRedirectUri(req, url, cfg.redirectUri),
+            client_id: cfg.clientId,
+            client_secret: cfg.clientSecret,
+            code_verifier: pending.verifier,
+          }),
+        });
+        if (!tokenRes.ok) return new Response("Token exchange failed", { status: 502, headers: { "set-cookie": clearState } });
+        const { access_token } = (await tokenRes.json()) as { access_token?: string };
+        if (!access_token) return new Response("Missing access token", { status: 502, headers: { "set-cookie": clearState } });
+
+        const infoRes = await fetch(disc.userinfo_endpoint, {
+          headers: { Authorization: `Bearer ${access_token}` },
+        });
+        if (!infoRes.ok) return new Response("Failed to fetch userinfo", { status: 502, headers: { "set-cookie": clearState } });
+        const info = (await infoRes.json()) as {
+          sub?: string;
+          preferred_username?: string;
+          name?: string;
+          email?: string;
+          groups?: string[];
+        };
+
+        const username = (info.preferred_username || info.name || info.email?.split("@")[0] || info.sub || "").trim();
+        if (!username) return new Response("No username in OIDC profile", { status: 400, headers: { "set-cookie": clearState } });
+
+        let user = findUserCI(username);
+        if (!user) {
+          if (!cfg.autoCreate) {
+            return new Response(`User "${username}" is not registered on this tunnel server`, { status: 403, headers: { "set-cookie": clearState } });
+          }
+          const privileges: Privilege[] = ["ws", "http"];
+          if (cfg.adminGroup && Array.isArray(info.groups) && info.groups.includes(cfg.adminGroup)) {
+            privileges.push("admin", "forceview");
+          }
+          user = {
+            name: username,
+            token: randomBytes(24).toString("hex"),
+            privileges,
+            blocked: false,
+            createdAt: Date.now(),
+          };
+          users.set(user.name, user);
+          saveUsers();
+        }
+        if (user.blocked) {
+          return new Response("User is blocked", { status: 403, headers: { "set-cookie": clearState } });
+        }
+
+        const headers = new Headers();
+        headers.append("set-cookie", clearState);
+        headers.append("set-cookie", `__tunnel_secret=${encodeURIComponent(user.token)}; Path=/; HttpOnly; SameSite=Lax`);
+
+        if (pending.cliPort) {
+          headers.set("location", `http://127.0.0.1:${pending.cliPort}/callback?token=${encodeURIComponent(user.token)}&user=${encodeURIComponent(user.name)}`);
+          return new Response(null, { status: 302, headers });
+        }
+
+        if (pending.returnTo) {
+          const dest = new URL(pending.returnTo, url.origin);
+          if (dest.hostname !== url.hostname) dest.searchParams.set("secret", user.token);
+          headers.set("location", dest.toString());
+          return new Response(null, { status: 302, headers });
+        }
+
+        return new Response(`Logged in via SSO as ${user.name}.\n`, { status: 200, headers });
+      } catch {
+        return new Response("SSO login failed", { status: 500, headers: { "set-cookie": clearState } });
+      }
+    }
 
     if (!subdomainLobby && (url.pathname === "/_tunnels" || url.pathname.startsWith("/_tunnels/"))) {
       if (url.pathname === "/_tunnels" && req.method === "GET") {

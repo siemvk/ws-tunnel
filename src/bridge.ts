@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -294,11 +294,20 @@ Options:
       --interval <ms>               Refresh interval for watch (default: 2000)
   -h, --help                        Show this help`;
 
+const HELP_LOGIN = `Usage: bun run src/bridge.ts login [options]
+
+Log in via OIDC SSO and save your user token to ~/.config/svk-tunnels/secret.
+
+Options:
+  -u, --url <url>           Tunnel server URL (default: wss://tunnel.siemvk.nl)
+  -h, --help                Show this help`;
+
 const HELP_MAIN = `Usage: bun run src/bridge.ts <command> [options]
 
 Commands:
   tunnel                    Host local WS/HTTP services or connect local clients
   manage                    List, watch, or close active server bindings
+  login                     Log in via SSO and save your token locally
 
 Config (~/.config/svk-tunnels/):
   secret                    Default host/admin secret
@@ -307,13 +316,53 @@ Config (~/.config/svk-tunnels/):
 
 Run "<command> --help" for command options.`;
 
+async function runSsoLogin(baseUrl: string) {
+  const httpBase = new URL(baseUrl);
+  httpBase.protocol = httpBase.protocol === "wss:" ? "https:" : httpBase.protocol === "ws:" ? "http:" : httpBase.protocol;
+  httpBase.pathname = "/_sso";
+
+  const { promise, resolve } = Promise.withResolvers<{ token: string; user: string }>();
+  const local = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const u = new URL(req.url);
+      if (u.pathname !== "/callback") return new Response("Not Found", { status: 404 });
+      const token = u.searchParams.get("token");
+      const user = u.searchParams.get("user") ?? "unknown";
+      if (!token) return new Response("Missing token", { status: 400 });
+      resolve({ token, user });
+      return new Response("Logged in! You can close this tab.", { headers: { "content-type": "text/plain" } });
+    },
+  });
+
+  httpBase.searchParams.set("cli_port", String(local.port));
+  const loginUrl = httpBase.toString();
+  console.log(`Open this URL to log in:\n  ${loginUrl}`);
+
+  const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "start" : "xdg-open";
+  try {
+    Bun.spawn([opener, loginUrl], { stdout: "ignore", stderr: "ignore" });
+  } catch {}
+
+  const { token, user } = await promise;
+  local.stop();
+
+  const dir = join(homedir(), ".config", "svk-tunnels");
+  mkdirSync(dir, { recursive: true });
+  const secretPath = join(dir, "secret");
+  writeFileSync(secretPath, `${token}\n`, { mode: 0o600 });
+  try { chmodSync(secretPath, 0o600); } catch {}
+  console.log(`Logged in as ${user} -> ${secretPath}`);
+}
+
 if (import.meta.main) {
   const [cmd, ...rest] = process.argv.slice(2);
   if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
     console.log(HELP_MAIN);
     process.exit(0);
   }
-  if (cmd !== "tunnel" && cmd !== "manage") {
+  if (cmd !== "tunnel" && cmd !== "manage" && cmd !== "login") {
     console.error(`Unknown command: ${cmd}\n\n${HELP_MAIN}`);
     process.exit(1);
   }
@@ -340,7 +389,12 @@ if (import.meta.main) {
   });
 
   if (values.help) {
-    console.log(cmd === "tunnel" ? HELP_TUNNEL : HELP_MANAGE);
+    console.log(cmd === "tunnel" ? HELP_TUNNEL : cmd === "login" ? HELP_LOGIN : HELP_MANAGE);
+    process.exit(0);
+  }
+
+  if (cmd === "login") {
+    await runSsoLogin(values.url);
     process.exit(0);
   }
 
