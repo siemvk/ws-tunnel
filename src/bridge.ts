@@ -350,6 +350,7 @@ async function runSsoLogin(baseUrl: string) {
   } catch {}
 
   const { token, user } = await promise;
+  await Bun.sleep(300);
   local.stop();
 
   const dir = join(homedir(), ".config", "svk-tunnels");
