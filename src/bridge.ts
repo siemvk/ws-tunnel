@@ -332,7 +332,11 @@ async function runSsoLogin(baseUrl: string) {
       const user = u.searchParams.get("user") ?? "unknown";
       if (!token) return new Response("Missing token", { status: 400 });
       resolve({ token, user });
-      return new Response("Logged in! You can close this tab.", { headers: { "content-type": "text/plain" } });
+      const safeUser = user.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+      return new Response(
+        `<!doctype html><html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ingelogd</title><style>:root{color-scheme:light dark;--bg:#f6f6f7;--card:#fff;--fg:#111;--muted:#666;--bd:#e2e2e6}@media(prefers-color-scheme:dark){:root{--bg:#0d0d0f;--card:#16161a;--fg:#f3f3f5;--muted:#9a9aa3;--bd:#2a2a32}}body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,sans-serif;padding:16px}main{width:100%;max-width:340px;background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:24px}h1{margin:0 0 6px;font-size:18px;color:#30a46c}p{margin:0;color:var(--muted);font-size:13px}</style></head><body><main><h1>✓ Authenticatie gelukt</h1><p>Ingelogd als <strong>${safeUser}</strong>. Je kunt dit tabblad sluiten.</p></main></body></html>`,
+        { headers: { "content-type": "text/html; charset=utf-8" } },
+      );
     },
   });
 

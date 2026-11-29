@@ -120,13 +120,8 @@ function ssoStartUrl(req: Request, url: URL, returnTo: string): string | null {
   return `${origin}/_sso?returnTo=${encodeURIComponent(returnTo)}`;
 }
 
-function renderLoginPage(lobbyName: string, ssoHref: string | null, failed: boolean): string {
-  const title = escapeHtml(lobbyName);
-  const ssoBtn = ssoHref
-    ? `<div class="or">of</div><a class="btn sso" href="${escapeHtml(ssoHref)}">Inloggen met SSO</a>`
-    : "";
-  const err = failed ? `<p class="err">Ongeldig wachtwoord of geen toegang.</p>` : "";
-  return `<!doctype html><html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} — Inloggen</title><style>
+function renderCardPage(title: string, body: string): string {
+  return `<!doctype html><html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><style>
 :root{color-scheme:light dark;--bg:#f6f6f7;--card:#fff;--fg:#111;--muted:#666;--bd:#e2e2e6;--ac:#111;--ac-fg:#fff}
 @media(prefers-color-scheme:dark){:root{--bg:#0d0d0f;--card:#16161a;--fg:#f3f3f5;--muted:#9a9aa3;--bd:#2a2a32;--ac:#f3f3f5;--ac-fg:#111}}
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,-apple-system,sans-serif;padding:16px}
@@ -137,8 +132,21 @@ input:focus{outline:2px solid var(--ac);outline-offset:-1px}
 .btn{display:block;width:100%;padding:10px 12px;border-radius:8px;border:1px solid var(--ac);background:var(--ac);color:var(--ac-fg);font:inherit;font-weight:500;text-align:center;text-decoration:none;cursor:pointer}
 .btn.sso{background:transparent;color:var(--fg);border-color:var(--bd)}.btn.sso:hover{border-color:var(--fg)}
 .or{text-align:center;color:var(--muted);font-size:12px;margin:12px 0}
-.err{color:#e5484d;font-size:13px;margin:0 0 12px}
-</style></head><body><main><h1>${title}</h1><p class="sub">Deze tunnel is beveiligd.</p>${err}<form method="GET"><input type="password" name="pass" placeholder="Wachtwoord" autofocus required><button class="btn" type="submit">Doorgaan</button></form>${ssoBtn}</main></body></html>`;
+.err{color:#e5484d;font-size:13px;margin:0 0 12px}.ok{color:#30a46c}
+</style></head><body><main>${body}</main></body></html>`;
+}
+
+function renderLoginPage(lobbyName: string, ssoHref: string | null, failed: boolean): string {
+  const title = escapeHtml(lobbyName);
+  const ssoBtn = ssoHref
+    ? `<div class="or">of</div><a class="btn sso" href="${escapeHtml(ssoHref)}">Inloggen met SSO</a>`
+    : "";
+  const err = failed ? `<p class="err">Ongeldig wachtwoord of geen toegang.</p>` : "";
+  return renderCardPage(`${lobbyName} — Inloggen`, `<h1>${title}</h1><p class="sub">Deze tunnel is beveiligd.</p>${err}<form method="GET"><input type="password" name="pass" placeholder="Wachtwoord" autofocus required><button class="btn" type="submit">Doorgaan</button></form>${ssoBtn}`);
+}
+
+function renderAuthOkPage(username: string): string {
+  return renderCardPage("Ingelogd", `<h1 class="ok">✓ Authenticatie gelukt</h1><p class="sub">Je bent ingelogd als <strong>${escapeHtml(username)}</strong>. Je kunt dit tabblad sluiten.</p>`);
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -448,7 +456,8 @@ const server = Bun.serve<WSData>({
           return new Response(null, { status: 302, headers });
         }
 
-        return new Response(`Logged in via SSO as ${user.name}.\n`, { status: 200, headers });
+        headers.set("content-type", "text/html; charset=utf-8");
+        return new Response(renderAuthOkPage(user.name), { status: 200, headers });
       } catch {
         return new Response("SSO login failed", { status: 500, headers: { "set-cookie": clearState } });
       }
