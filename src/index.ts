@@ -109,6 +109,38 @@ function isSafeReturnTo(raw: string | null): string | undefined {
   return undefined;
 }
 
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+}
+
+function ssoStartUrl(req: Request, url: URL, returnTo: string): string | null {
+  const cfg = getOidcConfig();
+  if (!cfg) return null;
+  const origin = cfg.redirectUri ? new URL(cfg.redirectUri).origin : `${req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() || url.protocol.replace(":", "")}://${req.headers.get("host") ?? url.host}`;
+  return `${origin}/_sso?returnTo=${encodeURIComponent(returnTo)}`;
+}
+
+function renderLoginPage(lobbyName: string, ssoHref: string | null, failed: boolean): string {
+  const title = escapeHtml(lobbyName);
+  const ssoBtn = ssoHref
+    ? `<div class="or">of</div><a class="btn sso" href="${escapeHtml(ssoHref)}">Inloggen met SSO</a>`
+    : "";
+  const err = failed ? `<p class="err">Ongeldig wachtwoord of geen toegang.</p>` : "";
+  return `<!doctype html><html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} — Inloggen</title><style>
+:root{color-scheme:light dark;--bg:#f6f6f7;--card:#fff;--fg:#111;--muted:#666;--bd:#e2e2e6;--ac:#111;--ac-fg:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#0d0d0f;--card:#16161a;--fg:#f3f3f5;--muted:#9a9aa3;--bd:#2a2a32;--ac:#f3f3f5;--ac-fg:#111}}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,-apple-system,sans-serif;padding:16px}
+main{width:100%;max-width:340px;background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:24px}
+h1{margin:0 0 4px;font-size:18px;font-weight:600}p.sub{margin:0 0 18px;color:var(--muted);font-size:13px}
+input{width:100%;padding:10px 12px;border:1px solid var(--bd);border-radius:8px;background:transparent;color:var(--fg);font:inherit;margin-bottom:10px}
+input:focus{outline:2px solid var(--ac);outline-offset:-1px}
+.btn{display:block;width:100%;padding:10px 12px;border-radius:8px;border:1px solid var(--ac);background:var(--ac);color:var(--ac-fg);font:inherit;font-weight:500;text-align:center;text-decoration:none;cursor:pointer}
+.btn.sso{background:transparent;color:var(--fg);border-color:var(--bd)}.btn.sso:hover{border-color:var(--fg)}
+.or{text-align:center;color:var(--muted);font-size:12px;margin:12px 0}
+.err{color:#e5484d;font-size:13px;margin:0 0 12px}
+</style></head><body><main><h1>${title}</h1><p class="sub">Deze tunnel is beveiligd.</p>${err}<form method="GET"><input type="password" name="pass" placeholder="Wachtwoord" autofocus required><button class="btn" type="submit">Doorgaan</button></form>${ssoBtn}</main></body></html>`;
+}
+
 function safeEqual(a: string, b: string): boolean {
   const ba = Buffer.from(a);
   const bb = Buffer.from(b);
@@ -533,6 +565,17 @@ const server = Bun.serve<WSData>({
       const hasPass = Boolean(pass && lobby.password && safeEqual(pass, lobby.password));
       const forceViewed = Boolean(lobby.password && !hasPass && canForceView(secret, basicDecoded));
       if (lobby.password && !hasPass && !forceViewed) {
+        if (req.method === "GET" && !authHeader && req.headers.get("accept")?.includes("text/html")) {
+          const proto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() || url.protocol.replace(":", "");
+          const cleanReturn = subdomainLobby
+            ? `${proto}://${hostname}${url.pathname}`
+            : url.pathname;
+          const ssoHref = ssoStartUrl(req, url, cleanReturn);
+          return new Response(renderLoginPage(lobbyId, ssoHref, Boolean(queryPass || querySecret)), {
+            status: 401,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        }
         return new Response("Unauthorized", {
           status: 401,
           headers: { "www-authenticate": 'Basic realm="Tunnel"' },
